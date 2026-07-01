@@ -1,0 +1,677 @@
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import re
+import shutil
+import sys
+import warnings
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+
+IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".tif", ".tiff"}
+DEFAULT_HEADERS = [
+    "product_index",
+    "bulk_type",
+    "folios",
+    "splits_bulk",
+    "quantity",
+    "product_number",
+]
+
+
+@dataclass(frozen=True)
+class Cell:
+    row: int
+    col: int
+    x: int
+    y: int
+    width: int
+    height: int
+
+    @property
+    def bbox(self) -> list[int]:
+        return [self.x, self.y, self.width, self.height]
+
+
+def lazy_imports() -> tuple[Any, Any]:
+    try:
+        import cv2
+        import numpy as np
+    except ImportError as exc:
+        raise SystemExit(
+            "Faltan dependencias. Instala primero: "
+            "python3 -m pip install -r requirements.txt"
+        ) from exc
+
+    return cv2, np
+
+
+def easyocr_gpu_setting(mode: str) -> bool | str:
+    if mode == "cpu":
+        return False
+    if mode == "gpu":
+        return True
+
+    try:
+        import torch
+    except ImportError:
+        return False
+
+    return bool(torch.cuda.is_available() or torch.backends.mps.is_available())
+
+
+def load_ocr_engine(engine: str, lang: str, easyocr_langs: str, ocr_gpu: str) -> dict[str, Any]:
+    if engine == "none":
+        return {"name": "none", "reader": None, "enabled": False}
+
+    if engine == "tesseract":
+        if shutil.which("tesseract") is None:
+            return {"name": "tesseract", "reader": None, "enabled": False}
+        try:
+            import pytesseract
+        except ImportError:
+            return {"name": "tesseract", "reader": None, "enabled": False}
+
+        return {"name": "tesseract", "reader": pytesseract, "lang": lang, "enabled": True}
+
+    if engine == "easyocr":
+        warnings.filterwarnings(
+            "ignore",
+            message=".*pin_memory.*",
+            category=UserWarning,
+        )
+        try:
+            import easyocr
+        except ImportError as exc:
+            raise SystemExit(
+                "EasyOCR no esta instalado. Instala el OCR con modelo asi:\n"
+                "python3 -m pip install -r requirements-ocr-model.txt"
+            ) from exc
+
+        fallback_tesseract = None
+        if shutil.which("tesseract") is not None:
+            try:
+                import pytesseract
+
+                fallback_tesseract = pytesseract
+            except ImportError:
+                fallback_tesseract = None
+
+        langs = [value.strip() for value in easyocr_langs.split(",") if value.strip()]
+        return {
+            "name": "easyocr",
+            "reader": easyocr.Reader(langs or ["en"], gpu=easyocr_gpu_setting(ocr_gpu)),
+            "langs": langs or ["en"],
+            "fallback_tesseract": fallback_tesseract,
+            "fallback_lang": lang,
+            "enabled": True,
+        }
+
+    raise SystemExit(f"Motor OCR no soportado: {engine}")
+
+
+def list_input_images(paths: list[str]) -> list[Path]:
+    if paths:
+        images = [Path(path).expanduser().resolve() for path in paths]
+    else:
+        base_dir = Path(__file__).resolve().parent
+        images = sorted(
+            path
+            for path in base_dir.iterdir()
+            if path.suffix.lower() in IMAGE_EXTENSIONS
+            and not path.name.endswith("_table_mask.png")
+        )
+
+    missing = [str(path) for path in images if not path.exists()]
+    if missing:
+        raise SystemExit(f"No existen estas imagenes: {', '.join(missing)}")
+
+    return images
+
+
+def cluster_positions(indices: Any, max_gap: int = 8) -> list[int]:
+    if len(indices) == 0:
+        return []
+
+    clusters: list[list[int]] = [[int(indices[0])]]
+    for index in indices[1:]:
+        index = int(index)
+        if index - clusters[-1][-1] <= max_gap:
+            clusters[-1].append(index)
+        else:
+            clusters.append([index])
+
+    return [round(sum(cluster) / len(cluster)) for cluster in clusters]
+
+
+def merge_positions(positions: list[int], max_gap: int) -> list[int]:
+    if not positions:
+        return []
+    return cluster_positions(sorted(positions), max_gap=max_gap)
+
+
+def fill_missing_regular_lines(lines: list[int]) -> list[int]:
+    if len(lines) < 4:
+        return lines
+
+    gaps = [b - a for a, b in zip(lines, lines[1:]) if b > a]
+    regular_gaps = sorted(gap for gap in gaps if 25 <= gap <= 90)
+    if not regular_gaps:
+        return lines
+
+    median_gap = regular_gaps[len(regular_gaps) // 2]
+
+    while len(lines) > 2 and lines[1] - lines[0] > median_gap * 2.2:
+        lines = lines[1:]
+
+    filled = [lines[0]]
+    for current_line in lines[1:]:
+        previous = filled[-1]
+        gap = current_line - previous
+        if gap > median_gap * 1.55:
+            missing_count = round(gap / median_gap) - 1
+            for offset in range(1, max(0, missing_count) + 1):
+                filled.append(round(previous + median_gap * offset))
+        filled.append(current_line)
+
+    return merge_positions(filled, max_gap=max(6, round(median_gap * 0.20)))
+
+
+def detect_hough_lines(gray: Any, cv2: Any, np: Any) -> tuple[list[int], list[int]]:
+    height, width = gray.shape
+    edges = cv2.Canny(gray, 50, 150, apertureSize=3)
+    lines = cv2.HoughLinesP(
+        edges,
+        1,
+        np.pi / 180,
+        threshold=80,
+        minLineLength=max(80, width // 8),
+        maxLineGap=25,
+    )
+    if lines is None:
+        return [], []
+
+    rows: list[int] = []
+    cols: list[int] = []
+    for x1, y1, x2, y2 in lines[:, 0]:
+        dx = int(x2) - int(x1)
+        dy = int(y2) - int(y1)
+        length = math.hypot(dx, dy)
+        angle = abs(math.degrees(math.atan2(dy, dx)))
+
+        if (angle < 5 or angle > 175) and length > width * 0.25:
+            rows.append(round((int(y1) + int(y2)) / 2))
+        elif abs(angle - 90) < 5 and length > height * 0.20:
+            cols.append(round((int(x1) + int(x2)) / 2))
+
+    return rows, cols
+
+
+def detect_table_lines(image: Any, cv2: Any, np: Any) -> tuple[list[int], list[int], Any]:
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    gray = cv2.GaussianBlur(gray, (3, 3), 0)
+    binary = cv2.adaptiveThreshold(
+        gray,
+        255,
+        cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
+        cv2.THRESH_BINARY_INV,
+        31,
+        12,
+    )
+
+    height, width = gray.shape
+    horizontal_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (max(10, width // 50), 1))
+    vertical_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (1, max(10, height // 50)))
+
+    horizontal = cv2.dilate(cv2.erode(binary, horizontal_kernel, iterations=1), horizontal_kernel, iterations=2)
+    vertical = cv2.dilate(cv2.erode(binary, vertical_kernel, iterations=1), vertical_kernel, iterations=2)
+    table_mask = cv2.bitwise_or(horizontal, vertical)
+
+    row_scores = (horizontal > 0).sum(axis=1)
+    col_scores = (vertical > 0).sum(axis=0)
+
+    row_indices = np.where(row_scores > width * 0.18)[0]
+    col_indices = np.where(col_scores > height * 0.10)[0]
+
+    morph_rows = cluster_positions(row_indices, max_gap=max(6, height // 220))
+    morph_cols = cluster_positions(col_indices, max_gap=max(6, width // 220))
+    hough_rows, hough_cols = detect_hough_lines(gray, cv2, np)
+
+    vertical_support = (vertical > 0).sum(axis=1)
+    vertical_indices = np.where(vertical_support > 20)[0]
+    if len(vertical_indices) > 0:
+        table_top = int(vertical_indices[0])
+        table_bottom = int(vertical_indices[-1])
+    else:
+        table_top = 0
+        table_bottom = height
+
+    rows = merge_positions(morph_rows + hough_rows, max_gap=max(10, height // 150))
+    cols = merge_positions(morph_cols + hough_cols, max_gap=max(12, width // 120))
+    rows = [row for row in rows if table_top - 45 <= row <= table_bottom + 45]
+    rows = fill_missing_regular_lines(rows)
+
+    return rows, cols, table_mask
+
+
+def build_cells(rows: list[int], cols: list[int], image_shape: tuple[int, int, int]) -> list[Cell]:
+    height, width = image_shape[:2]
+    cells: list[Cell] = []
+
+    for row_index in range(len(rows) - 1):
+        top, bottom = rows[row_index], rows[row_index + 1]
+        if bottom - top < max(18, height // 80):
+            continue
+
+        for col_index in range(len(cols) - 1):
+            left, right = cols[col_index], cols[col_index + 1]
+            if right - left < max(18, width // 90):
+                continue
+
+            margin = 4
+            x = max(0, left + margin)
+            y = max(0, top + margin)
+            w = min(width - x, right - left - margin * 2)
+            h = min(height - y, bottom - top - margin * 2)
+            cells.append(Cell(row=row_index, col=col_index, x=x, y=y, width=w, height=h))
+
+    return cells
+
+
+def clean_text(text: str) -> str:
+    text = text.replace("\n", " ")
+    text = text.replace("|", " ")
+    text = text.replace("—", " ")
+    text = text.replace("_", " ")
+    text = re.sub(r"\s+", " ", text)
+    text = text.strip()
+    if text and not re.search(r"[A-Za-z0-9]", text):
+        return ""
+    return text
+
+
+def prepare_cell_for_ocr(image: Any, cell: Cell, cv2: Any) -> Any:
+    crop = image[cell.y : cell.y + cell.height, cell.x : cell.x + cell.width]
+    gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+    gray = cv2.resize(gray, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC)
+    gray = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)[1]
+
+    inverted = 255 - gray
+    height, width = gray.shape
+    horizontal_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (max(12, width // 3), 1))
+    vertical_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (1, max(12, height // 3)))
+    horizontal = cv2.dilate(cv2.erode(inverted, horizontal_kernel), horizontal_kernel)
+    vertical = cv2.dilate(cv2.erode(inverted, vertical_kernel), vertical_kernel)
+    grid_mask = cv2.bitwise_or(horizontal, vertical)
+    gray[grid_mask > 0] = 255
+    return gray
+
+
+def prepare_cell_for_model_ocr(image: Any, cell: Cell, cv2: Any) -> Any:
+    crop = image[cell.y : cell.y + cell.height, cell.x : cell.x + cell.width]
+    height, width = crop.shape[:2]
+    top = min(max(6, height // 8), max(0, height - 4))
+    bottom = max(top + 1, height - max(4, height // 14))
+    left = min(max(6, width // 12), max(0, width - 4))
+    right = max(left + 1, width - max(4, width // 18))
+    crop = crop[top:bottom, left:right]
+    return cv2.resize(crop, None, fx=4, fy=4, interpolation=cv2.INTER_CUBIC)
+
+
+def easyocr_allowlist(cell: Cell) -> str | None:
+    if cell.row == 0:
+        return None
+    if cell.col in {0, 1, 2, 4}:
+        return "0123456789,."
+    if cell.col in {3, 5}:
+        return "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+    return None
+
+
+def is_blank_ocr_image(gray: Any, cv2: Any) -> bool:
+    dark_pixels = cv2.countNonZero(255 - gray)
+    total_pixels = gray.shape[0] * gray.shape[1]
+    dark_ratio = dark_pixels / total_pixels if total_pixels else 0
+    return dark_pixels < 20 or dark_ratio < 0.0015
+
+
+def ocr_cell(image: Any, cell: Cell, cv2: Any, ocr_engine: dict[str, Any]) -> str:
+    if not ocr_engine["enabled"]:
+        return ""
+
+    if ocr_engine["name"] == "tesseract":
+        gray = prepare_cell_for_ocr(image, cell, cv2)
+        if is_blank_ocr_image(gray, cv2):
+            return ""
+        config = "--psm 6 --oem 3"
+        text = ocr_engine["reader"].image_to_string(
+            gray,
+            lang=ocr_engine["lang"],
+            config=config,
+        )
+        return clean_text(text)
+
+    if ocr_engine["name"] == "easyocr":
+        crop = prepare_cell_for_model_ocr(image, cell, cv2)
+        allowlist = easyocr_allowlist(cell)
+        kwargs = {"detail": 0, "paragraph": False}
+        if allowlist:
+            kwargs["allowlist"] = allowlist
+        texts = ocr_engine["reader"].readtext(crop, **kwargs)
+        model_text = clean_text(" ".join(texts))
+
+        if cell.col == 4 and ocr_engine.get("fallback_tesseract") is not None:
+            gray = prepare_cell_for_ocr(image, cell, cv2)
+            fallback_text = clean_text(
+                ocr_engine["fallback_tesseract"].image_to_string(
+                    gray,
+                    lang=ocr_engine["fallback_lang"],
+                    config="--psm 7 --oem 3 -c tessedit_char_whitelist=0123456789,.",
+                )
+            )
+            model_digits = re.sub(r"\D+", "", model_text)
+            fallback_digits = re.sub(r"\D+", "", fallback_text)
+            if len(fallback_digits) > len(model_digits):
+                return fallback_text
+
+        return model_text
+
+    return ""
+
+
+def slug_header(text: str, fallback: str) -> str:
+    text = clean_text(text).lower()
+    text = re.sub(r"[^a-z0-9]+", "_", text)
+    text = text.strip("_")
+    return text or fallback
+
+
+def normalize_value(header: str, value: str) -> str:
+    value = clean_text(value)
+    if not value:
+        return ""
+
+    if header in {"product_index", "bulk_type", "folios", "quantity"}:
+        fixed = value.translate(
+            str.maketrans({"O": "0", "o": "0", "C": "0", "c": "0", "S": "5", "s": "5"})
+        )
+        if header == "quantity" and re.search(r"[,.]", fixed):
+            parts = re.split(r"[,.]", fixed, maxsplit=1)
+            left = re.sub(r"\D+", "", parts[0])
+            right = re.sub(r"\D+", "", parts[1]) if len(parts) > 1 else ""
+            if left and right:
+                return left + right.ljust(3, "0")[:3]
+        digits = re.sub(r"\D+", "", fixed)
+        if header == "bulk_type" and len(set(digits)) == 1:
+            return digits[:1]
+        return digits
+
+    if header == "splits_bulk":
+        fixed = value.upper()
+        fixed = fixed.translate(str.maketrans({"I": "1", "L": "1", "S": "5", "O": "0"}))
+        fixed = re.sub(r"[^A-Z0-9]+", "", fixed)
+        if len(fixed) >= 2:
+            fixed = fixed[:2]
+        fixed = fixed.replace("8", "B")
+        return fixed
+
+    if header == "product_number":
+        code = re.sub(r"[^A-Za-z0-9]+", "", value)
+        digits = re.sub(r"\D+", "", code)
+        if len(code) < 4 or len(digits) < 4:
+            return ""
+        return code.upper()
+
+    return value
+
+
+def has_useful_record_values(values: dict[str, str]) -> bool:
+    useful_headers = {"product_index", "bulk_type", "folios", "splits_bulk", "quantity"}
+    useful_count = sum(1 for header in useful_headers if values.get(header, ""))
+    return useful_count >= 3 or (bool(values.get("product_index")) and useful_count >= 2)
+
+
+def write_simple_image_json(output_dir: Path, result: dict[str, Any]) -> str:
+    image_path = Path(result["image"])
+    horizontal_records = [record["values"] for record in result["records"]]
+    simple_payload = {
+        "image": image_path.name,
+        "format": "filas_horizontales_por_product_index",
+        "source": result["ocr_engine"],
+        "device": result["ocr_device"],
+        "columns": DEFAULT_HEADERS,
+        "total_rows": len(horizontal_records),
+        "filas_horizontales": horizontal_records,
+    }
+
+    simple_dir = output_dir / "json_por_foto"
+    simple_dir.mkdir(parents=True, exist_ok=True)
+    simple_path = simple_dir / f"{image_path.stem}_simple.json"
+    simple_path.write_text(json.dumps(simple_payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    return str(simple_path)
+
+
+def run_yolo_on_cell(image: Any, cell: Cell, model: Any) -> list[dict[str, Any]]:
+    crop = image[cell.y : cell.y + cell.height, cell.x : cell.x + cell.width]
+    results = model.predict(crop, verbose=False)
+    detections: list[dict[str, Any]] = []
+
+    for result in results:
+        names = result.names
+        for box in result.boxes:
+            class_id = int(box.cls[0])
+            xyxy = [float(value) for value in box.xyxy[0].tolist()]
+            detections.append(
+                {
+                    "label": names.get(class_id, str(class_id)),
+                    "confidence": float(box.conf[0]),
+                    "bbox_xyxy": xyxy,
+                }
+            )
+
+    return detections
+
+
+def load_yolo_model(model_path: str | None) -> Any | None:
+    if not model_path:
+        return None
+
+    try:
+        from ultralytics import YOLO
+    except ImportError as exc:
+        raise SystemExit(
+            "Para usar YOLO instala ultralytics: python3 -m pip install ultralytics"
+        ) from exc
+
+    return YOLO(model_path)
+
+
+def save_cell_crop(output_dir: Path, image_stem: str, image: Any, cell: Cell, cv2: Any) -> str:
+    crop_dir = output_dir / "crops" / image_stem
+    crop_dir.mkdir(parents=True, exist_ok=True)
+    crop_path = crop_dir / f"row_{cell.row:02d}_col_{cell.col:02d}.png"
+    crop = image[cell.y : cell.y + cell.height, cell.x : cell.x + cell.width]
+    cv2.imwrite(str(crop_path), crop)
+    return str(crop_path)
+
+
+def process_image(
+    image_path: Path,
+    output_dir: Path,
+    ocr_engine: dict[str, Any],
+    save_crops: bool,
+    yolo_model: Any | None,
+) -> dict[str, Any]:
+    cv2, np = lazy_imports()
+    image = cv2.imread(str(image_path))
+    if image is None:
+        raise SystemExit(f"No pude abrir la imagen: {image_path}")
+
+    rows, cols, table_mask = detect_table_lines(image, cv2, np)
+    cells = build_cells(rows, cols, image.shape)
+
+    if len(rows) < 2 or len(cols) < 2 or not cells:
+        raise SystemExit(
+            f"No pude detectar una tabla clara en {image_path.name}. "
+            "Prueba con una foto mas recta, mejor iluminada o con mas contraste."
+        )
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    debug_path = output_dir / f"{image_path.stem}_table_mask.png"
+    cv2.imwrite(str(debug_path), table_mask)
+
+    cell_items: list[dict[str, Any]] = []
+    for cell in cells:
+        item: dict[str, Any] = {
+            "row": cell.row,
+            "col": cell.col,
+            "bbox": cell.bbox,
+            "text": ocr_cell(image, cell, cv2, ocr_engine),
+        }
+
+        if yolo_model is not None:
+            item["detections"] = run_yolo_on_cell(image, cell, yolo_model)
+
+        if save_crops:
+            item["crop_path"] = save_cell_crop(output_dir, image_path.stem, image, cell, cv2)
+
+        cell_items.append(item)
+
+    max_row = max(cell.row for cell in cells)
+    max_col = max(cell.col for cell in cells)
+    matrix = [["" for _ in range(max_col + 1)] for _ in range(max_row + 1)]
+    for item in cell_items:
+        matrix[item["row"]][item["col"]] = item["text"]
+
+    if len(matrix[0]) == len(DEFAULT_HEADERS):
+        headers = DEFAULT_HEADERS
+    else:
+        headers = [slug_header(text, f"col_{index + 1}") for index, text in enumerate(matrix[0])]
+    records = []
+    for row_number, row in enumerate(matrix[1:], start=1):
+        values = {
+            headers[index]: normalize_value(headers[index], row[index] if index < len(row) else "")
+            for index in range(len(headers))
+        }
+        if not has_useful_record_values(values):
+            continue
+        records.append({"row": row_number, "values": values})
+
+    return {
+        "image": str(image_path),
+        "debug_table_mask": str(debug_path),
+        "table": {
+            "rows_detected": len(rows),
+            "columns_detected": len(cols),
+            "cells_detected": len(cells),
+            "line_rows_y": rows,
+            "line_columns_x": cols,
+        },
+        "headers": headers,
+        "records": records,
+        "cells": cell_items,
+        "ocr_engine": ocr_engine["name"],
+        "ocr_device": getattr(ocr_engine.get("reader"), "device", "none"),
+        "ocr_enabled": ocr_engine["enabled"],
+        "yolo_enabled": yolo_model is not None,
+    }
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Secciona tablas en imagenes y exporta el contenido de cada cuadro a JSON."
+    )
+    parser.add_argument(
+        "images",
+        nargs="*",
+        help="Imagenes a procesar. Si no pasas ninguna, usa las imagenes de esta carpeta.",
+    )
+    parser.add_argument(
+        "--output",
+        default=str(Path(__file__).resolve().parent / "mtz_output.json"),
+        help="Ruta del JSON de salida.",
+    )
+    parser.add_argument(
+        "--lang",
+        default="eng",
+        help="Idioma de Tesseract OCR. Usa 'spa' si tienes instalado el paquete espanol.",
+    )
+    parser.add_argument(
+        "--ocr-engine",
+        choices=["tesseract", "easyocr", "none"],
+        default="tesseract",
+        help="Motor OCR para leer texto dentro de cada cuadro.",
+    )
+    parser.add_argument(
+        "--easyocr-langs",
+        default="en",
+        help="Idiomas de EasyOCR separados por coma, por ejemplo: en,es.",
+    )
+    parser.add_argument(
+        "--ocr-gpu",
+        choices=["auto", "gpu", "cpu"],
+        default="auto",
+        help="Aceleracion para EasyOCR. auto usa CUDA/MPS si PyTorch lo detecta.",
+    )
+    parser.add_argument(
+        "--save-crops",
+        action="store_true",
+        help="Guarda un recorte PNG por cada cuadro detectado.",
+    )
+    parser.add_argument(
+        "--yolo-model",
+        default=None,
+        help="Modelo YOLO opcional (.pt). Se ejecuta dentro de cada cuadro detectado.",
+    )
+    return parser.parse_args()
+
+
+def main() -> None:
+    args = parse_args()
+    images = list_input_images(args.images)
+    output_path = Path(args.output).expanduser().resolve()
+    output_dir = output_path.parent
+    ocr_engine = load_ocr_engine(args.ocr_engine, args.lang, args.easyocr_langs, args.ocr_gpu)
+    ocr_device = getattr(ocr_engine.get("reader"), "device", "none")
+    print(f"OCR: {ocr_engine['name']} | device: {ocr_device}")
+    yolo_model = load_yolo_model(args.yolo_model)
+
+    results = [
+        process_image(
+            image_path=image_path,
+            output_dir=output_dir,
+            ocr_engine=ocr_engine,
+            save_crops=args.save_crops,
+            yolo_model=yolo_model,
+        )
+        for image_path in images
+    ]
+
+    for result in results:
+        result["simple_json"] = write_simple_image_json(output_dir, result)
+
+    payload = {
+        "source_folder": str(Path(__file__).resolve().parent),
+        "images_processed": len(results),
+        "simple_json_folder": str(output_dir / "json_por_foto"),
+        "results": results,
+    }
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    output_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    print(f"JSON guardado en: {output_path}")
+
+    if not all(result["ocr_enabled"] for result in results):
+        print(
+            "Nota: el OCR no esta activo, asi que el JSON queda con celdas/bboxes "
+            "pero sin texto.",
+            file=sys.stderr,
+        )
+
+
+if __name__ == "__main__":
+    main()
