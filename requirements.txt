@@ -1,0 +1,25 @@
+# MTZ OCR - hybrid only
+#
+# Instala todo lo necesario para correr mtz.py.
+# No usa Tesseract.
+# Los modelos se descargan automaticamente en el primer uso:
+# - EasyOCR descarga sus modelos mediante easyocr/torch.
+# - PaddleOCR descarga sus modelos mediante paddleocr/paddlepaddle.
+
+# Core image/table processing
+numpy>=1.26.0
+opencv-python>=4.10.0
+
+# EasyOCR model runtime
+easyocr>=1.7.2
+torch>=2.2.0
+torchvision>=0.17.0
+
+# PaddleOCR model runtime
+paddleocr>=3.7.0
+paddlepaddle>=3.3.1
+
+# Common OCR/image dependencies used by the model stacks
+Pillow>=10.0.0
+PyYAML>=6.0.0
+scikit-image>=0.22.0
